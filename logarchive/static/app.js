@@ -5,6 +5,7 @@ const state = {
   pageSize: 20,
   total: 0,
   busy: false,
+  readOnly: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -89,6 +90,9 @@ function uploadWithProgress(url, formData, onProgress, headers = {}) {
 /* ------------------------------------------------------------------ status */
 
 function renderStatus(status) {
+  state.readOnly = Boolean(status.read_only);
+  applyReadOnlyMode();
+
   const active = status.active_dictionary;
   $("m-active").textContent = active ? active.name : "未启用";
   $("m-active-note").textContent = active
@@ -123,13 +127,26 @@ function renderStatus(status) {
   }
 
   const banner = $("error-banner");
-  if (status.last_recompression_error) {
+  if (status.last_recompression_error && !state.readOnly) {
     banner.classList.remove("hidden");
     $("error-text").textContent =
       `段 #${status.last_recompression_error.segment}：${status.last_recompression_error.error}（原段保留，可下载）`;
   } else {
     banner.classList.add("hidden");
   }
+}
+
+/* ----------------------------------------------------------- read-only mode */
+
+function applyReadOnlyMode() {
+  $("readonly-banner").classList.toggle("hidden", !state.readOnly);
+  // The whole upload and dictionary-management area is write-only UI.
+  document
+    .querySelectorAll(".columns, #retry-failed")
+    .forEach((el) => el.classList.toggle("hidden", state.readOnly));
+  document
+    .querySelectorAll("#dict-form button, #seg-form button")
+    .forEach((el) => { el.disabled = state.readOnly; });
 }
 
 /* ------------------------------------------------------------ dictionaries */
@@ -175,7 +192,7 @@ function renderDictionaries(items) {
 
     const actions = document.createElement("td");
     actions.className = "nowrap";
-    if (!item.active) {
+    if (!item.active && !state.readOnly) {
       const activate = document.createElement("button");
       activate.className = "small";
       activate.textContent = "启用";
@@ -277,7 +294,7 @@ function renderSegments(data) {
     badge.textContent = labels[status] || status;
     if (seg.recompress_error) badge.title = seg.recompress_error;
     stateCell.appendChild(badge);
-    if (status === "failed") {
+    if (status === "failed" && !state.readOnly) {
       const retry = document.createElement("button");
       retry.className = "small link";
       retry.textContent = "重试";

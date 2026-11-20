@@ -28,6 +28,45 @@ PORT=9090 docker compose up --build -d
 DATA_DIR=./data PORT=8080 python3 -m logarchive.app
 ```
 
+## 主机故障后的只读挂卷排障
+
+归档主机故障停写后，把原数据卷挂到另一台机器上，以**只读方式**启动本服务即可
+浏览和按段号下载，全程不向原卷写一个字节，也不需要复制整份归档：
+
+```bash
+# 原卷仍由命名卷 archive-data 提供；另起一个带 readonly profile 的实例
+docker compose --profile readonly up --build -d logarchive-readonly
+# 打开 http://localhost:8081（端口可用 READONLY_PORT 覆盖）
+```
+
+只读实例与正常实例的区别：
+
+- 原数据卷以 `:ro` 挂载，容器根文件系统也置为只读；所有写接口（上传段、
+  字典上传/启用/删除、重压重试）统一返回 `405 read_only_mode`，网页上的写操作
+  区域自动隐藏并显示“只读排障模式”横幅；浏览、列表、区间/整段下载照常可用。
+- 故障现场常常**没有 `archive.sqlite3-shm`**，而已提交的段记录还停留在
+  `archive.sqlite3-wal` 中、尚未回填主库。SQLite 在只读目录里既无法重建 SHM
+  （`mode=ro` 直接打不开），用 `immutable=1` 又会跳过 WAL 看不到这些段。
+  启动时服务只把很小的 SQLite 主库与 `-wal` 两个文件**复制到独立的可写目录**
+  （独立卷 `archive-runtime`，容器内 `/runtime`），在副本上做 `TRUNCATE`
+  检查点恢复全部已提交事务——因此即使卷上没有 SHM 文件，只在 WAL 中的段也会
+  出现在列表里并可按原段号下载。
+- 段本体（`blobs/`）、字典文件始终从只读原卷直接读取；下载解压产生的临时文件
+  和数据库副本都落在 `/runtime`，原卷内容保持不动（测试会逐文件哈希校验）。
+- 单区间 `Range` 请求、下载时的 SHA-256/长度校验语义与正常模式完全一致；
+  校验失败返回 `500 storage_error`，不会把损坏字节当成成功响应。
+- 后台重压 worker 在只读模式下强制停用，启动时也不做孤儿文件清理或状态改写。
+
+不用 compose 时的等价本地启动方式：
+
+```bash
+READ_ONLY=true DATA_DIR=/mnt/archive RUNTIME_DIR=/var/tmp/archive-runtime \
+  PORT=8081 python3 -m logarchive.app
+```
+
+> 只读实例不要和仍在写同一卷的归档实例同时运行；它面向的是“写端已停机”的
+> 故障接管场景。
+
 ## 网页上能做什么
 
 | 区域 | 操作 |
@@ -124,7 +163,9 @@ python3 -m logarchive.cli wait
 | `RECOMPRESS_DELAY_MS` | `100` | 后台每段之间的间隔 |
 | `RECOMPRESS_BATCH_SIZE` | `8` | 一次领取的段数 |
 | `MAX_RECOMPRESS_ATTEMPTS` | `5` | 单段连续失败上限 |
-| `WORKER_ENABLED` | `true` | 关闭后只入库/下载，不自动重压 |
+| `WORKER_ENABLED` | `true` | 关闭后只入库/下载，不自动重压（只读模式下强制为 `false`） |
+| `READ_ONLY` | `false` | 只读排障模式：停用全部写操作，原卷只读挂载 |
+| `RUNTIME_DIR` | — | 只读模式下的独立可写目录：SQLite 副本与下载临时文件位置（compose 只读服务固定 `/runtime`） |
 | `LOG_LEVEL` | `INFO` | 日志级别 |
 
 ## 数据目录结构
@@ -150,9 +191,10 @@ python3 -m logarchive.cli wait
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v        # 37 个用例：服务层 + HTTP 层
+python3 -m unittest discover -s tests -v        # 46 个用例：服务层 + HTTP 层 + 只读排障
 python3 scripts/acceptance_walkthrough.py --url http://localhost:8080
 python3 scripts/interruption_test.py            # 自带服务进程，SIGKILL 中断后续转
+python3 -I scripts/readonly_mount_demo.py       # 本地模拟只读挂卷：WAL-only 段可查可下载
 ```
 
 `scripts/acceptance_walkthrough.py` 会真实地在上传进行到一半时激活新字典，然后

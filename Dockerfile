@@ -7,12 +7,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOST=0.0.0.0
 
 RUN useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin logarchive \
-    && mkdir -p /data \
-    && chown -R logarchive:logarchive /data
+    && mkdir -p /data /runtime \
+    && chown -R logarchive:logarchive /data /runtime
 
 # The named volume is created with root ownership on first use; the image's
 # data dir is chowned above so a bind mount of an existing directory must be
 # writable by uid 10001 itself.
+#
+# /data holds the archive volume (blobs, dictionaries, SQLite database).
+# /runtime is a separate writable scratch area used only by read-only
+# incident mode: the SQLite sidecar copy and download spool files live there
+# while /data is mounted read-only.
 
 WORKDIR /app
 COPY logarchive/ /app/logarchive/

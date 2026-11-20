@@ -21,6 +21,7 @@ from .archive import (
     ArchiveService,
     ConflictError,
     NotFoundError,
+    ReadOnlyError,
     ValidationError,
 )
 from .config import Config
@@ -178,6 +179,29 @@ class Handler(BaseHTTPRequestHandler):
             f"{method} is not supported",
         )
 
+    def _read_only_rejected(self) -> None:
+        # The archive volume is mounted read-only for incident inspection:
+        # browsing and downloading stay available, every write is refused.
+        self.close_connection = True
+        payload = {
+            "error": {
+                "code": "read_only_mode",
+                "message": (
+                    "write operations are disabled while the archive runs "
+                    "in read-only mode"
+                ),
+            }
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Allow", "GET, HEAD")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _dispatch(self, method: str) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -215,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     return
             elif method == "POST":
+                if self.service.config.read_only:
+                    self._read_only_rejected()
+                    return
                 if path == "/api/dictionaries":
                     self._upload_dictionary()
                     return
@@ -230,6 +257,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._retry_recompression()
                     return
             elif method == "DELETE":
+                if self.service.config.read_only:
+                    self._read_only_rejected()
+                    return
                 match = DICTIONARY_PATH.match(path)
                 if match:
                     self.service.delete_dictionary(match.group(1))
@@ -246,6 +276,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_input", str(exc))
         except ConflictError as exc:
             self._send_error_json(HTTPStatus.CONFLICT, exc.code, exc.message, exc.details)
+        except ReadOnlyError:
+            self._read_only_rejected()
         except (BrokenPipeError, ConnectionResetError):
             # The client went away (aborted upload or download).  Nothing to
             # report, and the connection is already unusable.

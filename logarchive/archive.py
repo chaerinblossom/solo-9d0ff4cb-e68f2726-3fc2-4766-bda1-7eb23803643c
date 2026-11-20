@@ -16,7 +16,7 @@ from typing import Any, Optional
 
 from . import storage
 from .config import Config
-from .db import Database
+from .db import Database, prepare_writable_copy
 from .storage import StorageError
 
 log = logging.getLogger(__name__)
@@ -29,6 +29,17 @@ MAX_DICTIONARY_NAME = 80
 
 class NotFoundError(Exception):
     pass
+
+
+class ReadOnlyError(Exception):
+    """Raised for any mutating operation while the archive is in incident
+    read-only mode (the original data volume is mounted read-only)."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the archive is running in read-only incident mode; "
+            "write operations are disabled"
+        )
 
 
 class ConflictError(Exception):
@@ -70,27 +81,62 @@ class ArchiveService:
         self.data_dir = Path(config.data_dir)
         self.blob_dir = self.data_dir / "blobs"
         self.dict_dir = self.data_dir / "dictionaries"
-        self.tmp_dir = self.data_dir / "tmp"
-        self.blob_dir.mkdir(parents=True, exist_ok=True)
-        self.dict_dir.mkdir(parents=True, exist_ok=True)
-        self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
-        self.db = Database(self.data_dir / "archive.sqlite3")
-        self.db.initialise()
+        if config.read_only:
+            # Incident mode: the archive volume is mounted read-only and must
+            # stay untouched.  Blob and dictionary files are only read from it;
+            # every writable artefact (SQLite sidecar copy, download spools)
+            # goes to the independent runtime directory.
+            if config.runtime_dir is None:
+                raise ValueError("read-only mode requires a writable RUNTIME_DIR")
+            self.runtime_dir = Path(config.runtime_dir)
+            self.tmp_dir = self.runtime_dir / "tmp"
+            self.runtime_dir.mkdir(parents=True, exist_ok=True)
+            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            db_path = prepare_writable_copy(
+                self.data_dir / "archive.sqlite3", self.runtime_dir
+            )
+            self.db = Database(db_path)
+            # Initialise against the writable copy only; the original volume
+            # is never written to.
+            self.db.initialise()
+        else:
+            self.runtime_dir = None
+            self.tmp_dir = self.data_dir / "tmp"
+            self.blob_dir.mkdir(parents=True, exist_ok=True)
+            self.dict_dir.mkdir(parents=True, exist_ok=True)
+            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            self.db = Database(self.data_dir / "archive.sqlite3")
+            self.db.initialise()
 
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._worker: Optional[threading.Thread] = None
-        self._worker_state = "stopped" if not config.worker_enabled else "starting"
+        self._worker_state = (
+            "disabled" if (not config.worker_enabled or config.read_only) else "starting"
+        )
         self._current_segment: Optional[int] = None
 
-        self._recover_after_restart()
-        if config.worker_enabled:
-            # Orphan cleanup touches the shared blob directory, so it only runs
-            # in the single process that also owns the conversion worker.  A
-            # second, worker-less instance (e.g. a read-only sidecar) can then
-            # share the same volume safely.
-            self._cleanup_orphans()
+        if config.read_only:
+            # Never mutate metadata, never delete "orphans" from a volume we do
+            # not own: recovery and cleanup are write-side concerns.
+            log.info(
+                "archive started in read-only incident mode (data=%s, runtime=%s)",
+                self.data_dir,
+                self.runtime_dir,
+            )
+        else:
+            self._recover_after_restart()
+            if config.worker_enabled:
+                # Orphan cleanup touches the shared blob directory, so it only runs
+                # in the single process that also owns the conversion worker.  A
+                # second, worker-less instance (e.g. a read-only sidecar) can then
+                # share the same volume safely.
+                self._cleanup_orphans()
+
+    def _require_writable(self) -> None:
+        if self.config.read_only:
+            raise ReadOnlyError()
 
     # ------------------------------------------------------------------ setup
 
@@ -158,7 +204,7 @@ class ArchiveService:
     # --------------------------------------------------------------- lifecycle
 
     def start_worker(self) -> None:
-        if not self.config.worker_enabled:
+        if self.config.read_only or not self.config.worker_enabled:
             self._worker_state = "disabled"
             return
         if self._worker and self._worker.is_alive():
@@ -464,6 +510,7 @@ class ArchiveService:
         return data
 
     def create_dictionary(self, name: str, data: bytes) -> dict[str, Any]:
+        self._require_writable()
         if not data:
             raise ValidationError("dictionary must not be empty")
         if len(data) > storage.MAX_DICTIONARY_SIZE:
@@ -534,6 +581,7 @@ class ArchiveService:
         }
 
     def activate_dictionary(self, dictionary_id: str) -> dict[str, Any]:
+        self._require_writable()
         with self.db.write() as conn:
             row = conn.execute(
                 "SELECT * FROM dictionaries WHERE id = ?", (dictionary_id,)
@@ -565,6 +613,7 @@ class ArchiveService:
         return self.get_dictionary(dictionary_id)
 
     def delete_dictionary(self, dictionary_id: str) -> None:
+        self._require_writable()
         with self.db.write() as conn:
             row = conn.execute(
                 "SELECT * FROM dictionaries WHERE id = ?", (dictionary_id,)
@@ -599,6 +648,7 @@ class ArchiveService:
         *,
         expected_sha256: Optional[str] = None,
     ) -> dict[str, Any]:
+        self._require_writable()
         source = Path(source_path)
         with open(source, "rb") as handle:
             sha, size = storage.hash_stream(handle)
@@ -827,6 +877,7 @@ class ArchiveService:
                 "SELECT COUNT(*) AS n FROM dictionaries"
             ).fetchone()["n"]
         return {
+            "read_only": self.config.read_only,
             "active_dictionary": self._dict_row(active) if active else None,
             "dictionaries": dict_count,
             "segments": totals["segments"],
@@ -857,6 +908,7 @@ class ArchiveService:
     # --------------------------------------------------------------- operations
 
     def retry_recompression(self, number: Optional[int] = None) -> dict[str, Any]:
+        self._require_writable()
         with self.db.write() as conn:
             if number is not None:
                 row = conn.execute(
@@ -889,6 +941,7 @@ class ArchiveService:
 
     def run_recompression_once(self, limit: int = 1) -> int:
         """Synchronous conversion helper used by tests and manual recovery."""
+        self._require_writable()
         processed = 0
         for _ in range(max(1, limit)):
             batch = self._claim_batch()

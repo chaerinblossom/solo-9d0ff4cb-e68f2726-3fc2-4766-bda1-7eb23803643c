@@ -32,5 +32,58 @@ services:
       start_period: 5s
     stop_grace_period: 30s
 
+  # Read-only incident mode.  Start it while the writer host is down and the
+  # original volume is attached to this host:
+  #
+  #   docker compose --profile readonly up --build -d logarchive-readonly
+  #
+  # The archive volume is mounted read-only (ro) and never written to.  The
+  # SQLite main/wal files are copied into the separate writable runtime
+  # volume at startup, so segments committed but not yet backfilled into the
+  # main database (frames still in the WAL, possibly without any -shm file)
+  # are still listed and downloadable.  All write endpoints answer 405.
+  logarchive-readonly:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: logarchive:local
+    container_name: logarchive-readonly
+    profiles: ["readonly"]
+    restart: unless-stopped
+    ports:
+      - "${READONLY_PORT:-8081}:8080"
+    environment:
+      DATA_DIR: /data
+      RUNTIME_DIR: /runtime
+      READ_ONLY: "true"
+      WORKER_ENABLED: "false"
+      PORT: "8080"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MAX_SEGMENT_BYTES: ${MAX_SEGMENT_BYTES:-536870912}
+    volumes:
+      # The original archive volume: mounted strictly read-only.
+      - type: volume
+        source: archive-data
+        target: /data
+        read_only: true
+      # Independent writable scratch area: metadata copy and download
+      # spool files only; the full archive is never copied.
+      - archive-runtime:/runtime
+    tmpfs:
+      - /tmp:size=64m
+    read_only: true
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    stop_grace_period: 30s
+
 volumes:
   archive-data:
+  archive-runtime:

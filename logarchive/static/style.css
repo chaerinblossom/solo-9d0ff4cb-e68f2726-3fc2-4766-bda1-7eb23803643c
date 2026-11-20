@@ -184,6 +184,12 @@ button.small { padding: 4px 10px; font-size: 12px; }
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
 }
 .banner.warn { background: rgba(214, 165, 69, .08); border: 1px solid rgba(214, 165, 69, .35); color: #f0d59a; }
+.readonly-banner {
+  margin: 14px 28px 0;
+  background: rgba(77, 182, 172, .1);
+  border: 1px solid rgba(77, 182, 172, .4);
+  color: #b8ece6;
+}
 .hidden { display: none !important; }
 
 .progress { display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--muted); }
